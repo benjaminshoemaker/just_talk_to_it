@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APPLY="$ROOT_DIR/scripts/apply.sh"
 SYNC="$ROOT_DIR/scripts/sync.sh"
+DOCS_LIST="$ROOT_DIR/scripts/docs-list.sh"
+ATOMIC_COMMIT="$ROOT_DIR/scripts/atomic-commit.sh"
+ESCALATE="$ROOT_DIR/scripts/escalate.sh"
+REFACTOR_PASS="$ROOT_DIR/scripts/refactor-pass.sh"
+PARALLEL_START="$ROOT_DIR/scripts/parallel-start.sh"
+PROPAGATE="$ROOT_DIR/scripts/propagate-pattern.sh"
 
 pass() {
   echo "[PASS] $1"
@@ -14,12 +20,22 @@ fail() {
   exit 1
 }
 
-new_repo() {
-  local dir
-  dir=$(mktemp -d)
+init_git_repo() {
+  local dir="$1"
   (
     cd "$dir"
     git init >/dev/null
+    git config user.email "jtti-tests@example.com"
+    git config user.name "JTTI Tests"
+  )
+}
+
+new_repo() {
+  local dir
+  dir=$(mktemp -d)
+  init_git_repo "$dir"
+  (
+    cd "$dir"
     printf '# Demo\n' > README.md
     git add .
     git commit -m init >/dev/null
@@ -36,6 +52,14 @@ assert_contains() {
   local path="$1"
   local pattern="$2"
   grep -qF "$pattern" "$path" || fail "Expected '$pattern' in $path"
+}
+
+assert_not_contains() {
+  local path="$1"
+  local pattern="$2"
+  if grep -qF "$pattern" "$path"; then
+    fail "Did not expect '$pattern' in $path"
+  fi
 }
 
 assert_not_exists() {
@@ -110,5 +134,151 @@ set -e
 assert_exit 1 "$ec"
 assert_contains "/tmp/jtti-test7.log" "Manifest missing"
 pass "sync without manifest fails clearly"
+
+# Test 8: docs-list strictness warning/error behavior
+repo6=$(new_repo)
+mkdir -p "$repo6/docs"
+cat > "$repo6/docs/good.md" <<'EOF'
+---
+summary: Good doc
+read_when:
+  - you need a canonical reference
+---
+
+Body
+EOF
+cat > "$repo6/docs/missing-frontmatter.md" <<'EOF'
+# Missing Front Matter
+EOF
+
+"$DOCS_LIST" --target "$repo6" --strictness warning >/tmp/jtti-test8a.log
+assert_contains "/tmp/jtti-test8a.log" "Summary: 2 docs, 1 warnings"
+set +e
+"$DOCS_LIST" --target "$repo6" --strictness error >/tmp/jtti-test8b.log
+ec=$?
+set -e
+assert_exit 2 "$ec"
+pass "docs-list strictness modes behave correctly"
+
+# Test 9: atomic-commit stages/commits only selected paths
+repo7=$(new_repo)
+(
+  cd "$repo7"
+  printf 'line a\n' > a.txt
+  printf 'line b\n' > b.txt
+  git add a.txt b.txt
+  git commit -m "add a and b" >/dev/null
+  printf 'line a changed\n' > a.txt
+  printf 'line b changed\n' > b.txt
+)
+
+"$ATOMIC_COMMIT" --repo "$repo7" --message "dry run" --path a.txt --dry-run >/tmp/jtti-test9a.log
+if [[ -n "$(git -C "$repo7" diff --cached --name-only)" ]]; then
+  fail "atomic-commit dry-run should not stage anything"
+fi
+
+"$ATOMIC_COMMIT" --repo "$repo7" --path a.txt --no-commit >/tmp/jtti-test9b.log
+staged_paths=$(git -C "$repo7" diff --cached --name-only)
+[[ "$staged_paths" == "a.txt" ]] || fail "Expected staged path to be a.txt, got: $staged_paths"
+git -C "$repo7" reset -- a.txt >/dev/null
+
+"$ATOMIC_COMMIT" --repo "$repo7" --message "atomic a only" --path a.txt >/tmp/jtti-test9c.log
+assert_contains "/tmp/jtti-test9c.log" "Created commit"
+last_commit_files=$(git -C "$repo7" show --name-only --pretty=format: HEAD | sed '/^$/d')
+echo "$last_commit_files" | grep -qx "a.txt" || fail "Expected commit to contain only a.txt"
+assert_not_contains <(echo "$last_commit_files") "b.txt"
+pass "atomic-commit scopes to selected paths"
+
+# Test 10: escalate redacts sensitive paths and writes bundle in write mode
+repo8=$(new_repo)
+mkdir -p "$repo8/src"
+printf 'const value = 1;\n' > "$repo8/src/main.ts"
+printf 'API_KEY=supersecret\n' > "$repo8/.env"
+
+"$ESCALATE" --target "$repo8" --title "Escalation Test" --problem "Need deeper analysis" --file src/main.ts --file .env >/tmp/jtti-test10a.log
+assert_contains "/tmp/just-talk-to-it-last-escalate-report.json" '"files_included": 1'
+assert_contains "/tmp/just-talk-to-it-last-escalate-report.json" '"files_skipped_sensitive": 1'
+
+"$ESCALATE" --target "$repo8" --title "Escalation Test" --problem "Need deeper analysis" --file src/main.ts --file .env --write >/tmp/jtti-test10b.log
+escalation_bundle=$(find "$repo8/.just-talk-to-it/escalations" -type f -name bundle.md | sort | tail -n1)
+assert_file_exists "$escalation_bundle"
+assert_contains "$escalation_bundle" "src/main.ts"
+assert_not_contains "$escalation_bundle" "### .env"
+pass "escalate handles sensitive files and write mode"
+
+# Test 11: refactor-pass produces report in dry-run and write mode
+repo9=$(new_repo)
+"$REFACTOR_PASS" --target "$repo9" >/tmp/jtti-test11a.log
+assert_file_exists "/tmp/just-talk-to-it-last-refactor-report.md"
+assert_contains "/tmp/just-talk-to-it-last-refactor-report.md" "# Refactor Pass Report"
+
+"$REFACTOR_PASS" --target "$repo9" --write >/tmp/jtti-test11b.log
+refactor_report=$(find "$repo9/.just-talk-to-it/refactor" -type f -name report.md | sort | tail -n1)
+assert_file_exists "$refactor_report"
+assert_contains "$refactor_report" "# Refactor Pass Report"
+pass "refactor-pass writes expected reports"
+
+# Test 12: parallel-start creates plan file
+repo10=$(new_repo)
+"$PARALLEL_START" --target "$repo10" --sessions 2 >/tmp/jtti-test12.log
+parallel_plan=$(find "$repo10/.just-talk-to-it/parallel" -type f -name plan.md | sort | tail -n1)
+assert_file_exists "$parallel_plan"
+assert_contains "$parallel_plan" "Sessions: 2"
+pass "parallel-start generates session plan"
+
+# Test 13: propagate-pattern plan + guarded write behavior
+search_root=$(mktemp -d)
+repo11="$search_root/repo-match"
+repo12="$search_root/repo-nomatch"
+mkdir -p "$repo11" "$repo12"
+init_git_repo "$repo11"
+init_git_repo "$repo12"
+(
+  cd "$repo11"
+  printf '# Notes\nOld Pattern\n' > notes.md
+  git add notes.md
+  git commit -m "init repo11" >/dev/null
+)
+(
+  cd "$repo12"
+  printf '# Notes\nNo matching pattern\n' > notes.md
+  git add notes.md
+  git commit -m "init repo12" >/dev/null
+)
+
+"$PROPAGATE" --search-text "Old Pattern" --replace-text "New Pattern" --search-root "$search_root" --max-depth 3 --file-glob "*.md" >/tmp/jtti-test13a.log
+prop_report=$(awk '/^Report:/ {print $2}' /tmp/jtti-test13a.log | tail -n1)
+assert_file_exists "$prop_report"
+assert_contains "$prop_report" '"matched_repos": 1'
+
+printf 'dirty\n' > "$repo11/dirty.txt"
+set +e
+"$PROPAGATE" --search-text "Old Pattern" --replace-text "New Pattern" --search-root "$search_root" --max-depth 3 --file-glob "*.md" --write >/tmp/jtti-test13b.log
+ec=$?
+set -e
+assert_exit 2 "$ec"
+
+"$PROPAGATE" --search-text "Old Pattern" --replace-text "New Pattern" --search-root "$search_root" --max-depth 3 --file-glob "*.md" --write --include-dirty >/tmp/jtti-test13c.log
+assert_contains "$repo11/notes.md" "New Pattern"
+assert_not_contains "$repo11/notes.md" "Old Pattern"
+pass "propagate-pattern supports plan mode and guarded write mode"
+
+# Test 14: propagate-pattern expands tilde search roots
+tilde_root="$HOME/.jtti-tilde-root-$$"
+mkdir -p "$tilde_root/repo-tilde"
+init_git_repo "$tilde_root/repo-tilde"
+(
+  cd "$tilde_root/repo-tilde"
+  printf 'Old Pattern\n' > tilde.md
+  git add tilde.md
+  git commit -m "init tilde repo" >/dev/null
+)
+
+"$PROPAGATE" --search-text "Old Pattern" --replace-text "New Pattern" --search-root "~/.jtti-tilde-root-$$" --max-depth 3 --file-glob "*.md" >/tmp/jtti-test14.log
+tilde_report=$(awk '/^Report:/ {print $2}' /tmp/jtti-test14.log | tail -n1)
+assert_file_exists "$tilde_report"
+assert_contains "$tilde_report" '"matched_repos": 1'
+rm -rf "$tilde_root"
+pass "propagate-pattern expands ~ search roots"
 
 echo "All tests passed"

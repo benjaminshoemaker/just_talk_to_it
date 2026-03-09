@@ -1,0 +1,21 @@
+{
+  "docs": {
+    "strictness": "warning",
+    "exclude_dirs_csv": "archive,research"
+  },
+  "parallel": {
+    "default_sessions": 3
+  },
+  "propagate": {
+    "search_root": "~/Projects",
+    "max_depth": 4
+  },
+  "escalate": {
+    "default_backend": "bundle",
+    "max_file_chars": 20000,
+    "redact_path_substrings_csv": "secret,token,credential,password"
+  },
+  "refactor": {
+    "large_file_lines": 500
+  }
+}
